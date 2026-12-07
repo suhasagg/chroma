@@ -26,8 +26,16 @@ Example:
     >>> print(stats)
 """
 
-from typing import TYPE_CHECKING, Optional, Dict, Any, cast, Tuple
-from collections import defaultdict
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    Mapping,
+    Optional,
+    Tuple,
+    cast,
+)
 from chromadb.api.types import OneOrMany, Where, maybe_cast_one_to_many
 from chromadb.api.functions import STATISTICS_FUNCTION
 
@@ -123,10 +131,76 @@ def detach_statistics_function(
     )
 
 
+_TypedCounts = Dict[str, Dict[str, Dict[str, int]]]
+
+
+def _collect_statistics(
+    metadatas: Iterable[Optional[Mapping[str, Any]]],
+    typed_counts: _TypedCounts,
+    summary: Dict[str, Any],
+) -> None:
+    """Fold one page of statistics records into ``typed_counts`` and ``summary``.
+
+    Counts are kept per (key, display value, value type). The statistics
+    function stores one record per typed value, and values of different types
+    can share a display value (the int ``1`` and the str ``"1"``).
+    """
+    for metadata in metadatas:
+        if metadata is None:
+            continue
+
+        meta_key = metadata.get("key")
+        value = metadata.get("value")
+        value_label = metadata.get("value_label")
+        value_type = metadata.get("type")
+        count = metadata.get("count")
+
+        if meta_key is None or value is None or value_type is None or count is None:
+            continue
+
+        if meta_key == "summary":
+            if value == "total_count":
+                summary["total_count"] = count
+            continue
+
+        # Prioritize value_label if present, otherwise use value
+        stats_key = value_label if value_label is not None else value
+        assert isinstance(meta_key, str)
+        assert isinstance(stats_key, str)
+        assert isinstance(value_type, str)
+        assert isinstance(count, int)
+        typed_counts.setdefault(meta_key, {}).setdefault(stats_key, {})[
+            value_type
+        ] = count
+
+
+def _format_statistics(
+    typed_counts: _TypedCounts, include_types: bool
+) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    if include_types:
+        return {
+            key: {
+                value: {
+                    value_type: {"count": count}
+                    for value_type, count in by_type.items()
+                }
+                for value, by_type in values.items()
+            }
+            for key, values in typed_counts.items()
+        }
+    return {
+        key: {
+            value: {"count": sum(by_type.values())} for value, by_type in values.items()
+        }
+        for key, values in typed_counts.items()
+    }
+
+
 def get_statistics(
     collection: "Collection",
     stats_collection_name: str,
     keys: Optional[OneOrMany[str]] = None,
+    include_types: bool = False,
 ) -> Dict[str, Any]:
     """Get the current statistics for a collection.
 
@@ -139,6 +213,12 @@ def get_statistics(
         keys: Optional metadata key(s) to filter statistics for. Can be a single key
               string or a list of keys. If provided, only returns statistics for
               those specific keys.
+        include_types: If True, report each value's counts per metadata value
+              type ("bool", "int", "float", "str" or "sparse"), as
+              ``{"value1": {"int": {"count": count}, "str": {"count": count}}}``.
+              By default, values of different types that share a display value
+              (the int ``1`` and the str ``"1"``) are reported as one entry
+              whose count is the sum of their counts.
 
     Returns:
         Dict[str, Any]: A dictionary with the structure:
@@ -215,7 +295,7 @@ def get_statistics(
     )
 
     # Get all statistics records by paginating through the stats collection
-    stats: Dict[str, Dict[str, Dict[str, int]]] = defaultdict(lambda: defaultdict(dict))
+    typed_counts: _TypedCounts = {}
     summary: Dict[str, Any] = {}
 
     offset = 0
@@ -235,37 +315,14 @@ def get_statistics(
         if not metadatas:
             break
 
-        for metadata in metadatas:
-            if metadata is None:
-                continue
-
-            meta_key = metadata.get("key")
-            value = metadata.get("value")
-            value_label = metadata.get("value_label")
-            value_type = metadata.get("type")
-            count = metadata.get("count")
-
-            if (
-                meta_key is not None
-                and value is not None
-                and value_type is not None
-                and count is not None
-            ):
-                if meta_key == "summary":
-                    if value == "total_count":
-                        summary["total_count"] = count
-                else:
-                    # Prioritize value_label if present, otherwise use value
-                    stats_key = value_label if value_label is not None else value
-                    assert isinstance(meta_key, str)
-                    assert isinstance(stats_key, str)
-                    assert isinstance(count, int)
-                    stats[meta_key][stats_key]["count"] = count
+        _collect_statistics(metadatas, typed_counts, summary)
 
         # Advance to next page using the actual number of items returned
         offset += len(metadatas)
 
-    result = {"statistics": dict(stats)}
+    result: Dict[str, Any] = {
+        "statistics": _format_statistics(typed_counts, include_types)
+    }
     if summary:
         result["summary"] = summary
 
